@@ -1,3 +1,6 @@
 cdsapi
 xarray
 netCDF4
+pygrib
+eccodes
+scipy
