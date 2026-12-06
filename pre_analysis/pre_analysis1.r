@@ -94,3 +94,28 @@ ggsave(
   dpi = 150,
   bg = "white"   
 )
+
+
+
+# -----------------------------------------------------------------------------------
+# GLOBAL AVERAGE TREND
+# -----------------------------------------------------------------------------------
+
+yearly_means <- sst_year_month_avg %>%
+    group_by(year) %>%
+    summarize(mean_sst = mean(sst, na.rm = TRUE))
+
+p <- ggplot(yearly_means, aes(x = year, y = mean_sst)) +
+  geom_point(size = 2) +
+  theme_minimal() +
+  labs(x = "Year", y = "Annual Mean SST (K)",
+       title = "Annual Global Mean SST (1950–2025)")
+
+ggsave(
+  filename = file.path(out_dir, "sst_yearly_avg.png"),
+  plot = p,
+  width = 10,
+  height = 6,
+  dpi = 150,
+  bg = "white"   
+)
