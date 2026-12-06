@@ -86,3 +86,62 @@ ggsave(
   dpi = 150,
   bg = "white"   
 )
+
+# -----------------------------------------------------------------------------------
+# CORRELATION WITH ONI INDEX
+# -----------------------------------------------------------------------------------
+
+oni <- read.csv(".downloads/oni.csv")
+
+# Correlation between sst maps and oni index at corresponding time t
+cor_lag0 <- cor(sst_as_dataset, oni$oni[1:912], use = "pairwise.complete.obs") 
+map_lag0 <- matrix(data = cor_lag0, nrow = 24, ncol = 72)
+
+# Correlation between sst maps and oni index with a lag of 6 (the future task I need to solve)
+cor_lag6 <- cor(sst_as_dataset, oni$oni[7:918], use = "pairwise.complete.obs")
+map_lag6 <- matrix(data = cor_lag6, nrow = 24, ncol = 72)
+
+# Shared helper to format and save ONI correlation maps
+save_oni_cor_map <- function(cor_map, title, filename, out_dir) {
+  colnames(cor_map) <- 1:72
+  rownames(cor_map) <- 1:24
+
+  df_cor <- as.data.frame(as.table(cor_map))
+  colnames(df_cor) <- c("lat", "lon", "cor")
+  df_cor$lon <- as.numeric(as.character(df_cor$lon))
+  df_cor$lat <- as.numeric(as.character(df_cor$lat))
+
+  p <- ggplot(df_cor, aes(x = lon, y = lat, fill = cor)) +
+    geom_raster() +
+    scale_fill_gradient2(low = "#2166ac", mid = "white", high = "#b2182b",
+                         midpoint = 0, limits = c(-1, 1), na.value = "grey85") +
+    scale_x_continuous(expand = c(0, 0)) +
+    scale_y_reverse(expand = c(0, 0)) +
+    theme_minimal() +
+    labs(x = "lon", y = "lat", fill = "cor", title = title)
+
+  ggsave(
+    filename = file.path(out_dir, filename),
+    plot = p,
+    width = 10,
+    height = 6,
+    dpi = 150,
+    bg = "white"
+  )
+}
+
+# Plot for lag0
+save_oni_cor_map(
+  cor_map  = map_lag0,
+  title    = "Correlation between SST Anomalies (t) and ONI (t)",
+  filename = "Map_oni_corr_lag0.png",
+  out_dir  = out_dir
+)
+
+# Plot for lag6
+save_oni_cor_map(
+  cor_map  = map_lag6,
+  title    = "Correlation between SST Anomalies (t) and ONI (t + 6)",
+  filename = "Map_oni_corr_lag6.png",
+  out_dir  = out_dir
+)
