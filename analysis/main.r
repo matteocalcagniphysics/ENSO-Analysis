@@ -3,12 +3,11 @@
 # ============================================================
 
 library(reticulate)
+library(glmnet)
 
 np <- import("numpy")
 
-data <- np$load(
-  "/Users/danielecarla/Desktop/Data science/ENSO-Analysis/.datasets/reanalysis-era5.npz"
-)
+data <- np$load(".datasets/reanalysis-era5.npz")
 
 # ============================================================
 # 1. HYPERPARAMETERS
@@ -40,8 +39,68 @@ stopifnot(length(year) == n_months)
 stopifnot(length(month) == n_months)
 
 # ============================================================
-# 3. CONSTRUCTION OF TEMPORAL WINDOWS
+# 3. ANOMALY COMPUTATION & CONSTRUCTION OF TEMPORAL WINDOWS
 # ============================================================
+
+# Remove seasonal cycle and linear trend (anomaly computation)
+compute_sst_anomalies <- function(X, months) {
+  stopifnot(length(dim(X)) == 3)
+  stopifnot(dim(X)[1] == length(months))
+
+  n_t <- dim(X)[1]
+  n_r <- dim(X)[2]
+  n_c <- dim(X)[3]
+
+  # Mask zeros as NA so land/missing values do not bias climatology or trend
+  is_zero <- (X == 0)
+  X_clean <- X
+  X_clean[is_zero] <- NA_real_
+
+  # 1. Remove seasonal cycle (monthly climatology)
+  clim <- array(NA_real_, dim = c(12, n_r, n_c))
+  for (m in 1:12) {
+    clim[m, , ] <- colMeans(X_clean[months == m, , , drop = FALSE], dims = 1, na.rm = TRUE)
+  }
+
+  X_no_clim <- X_clean
+  for (m in 1:12) {
+    idx <- which(months == m)
+    if (length(idx) > 0) {
+      X_no_clim[idx, , ] <- sweep(X_clean[idx, , , drop = FALSE], c(2, 3), clim[m, , ], "-")
+    }
+  }
+
+  # 2. Remove linear trend per grid cell (OLS)
+  t_vec <- seq_len(n_t)
+  X_anom <- array(NA_real_, dim = dim(X_no_clim))
+  for (i in seq_len(n_r)) {
+    for (j in seq_len(n_c)) {
+      y_ij <- X_no_clim[, i, j]
+      valid <- is.finite(y_ij)
+      if (sum(valid) >= 2) {
+        t_v <- t_vec[valid]
+        y_v <- y_ij[valid]
+        t_bar <- mean(t_v)
+        y_bar <- mean(y_v)
+        denom <- sum((t_v - t_bar)^2)
+        if (denom > 0) {
+          slope <- sum((t_v - t_bar) * (y_v - y_bar)) / denom
+          intercept <- y_bar - slope * t_bar
+          X_anom[valid, i, j] <- y_v - (intercept + slope * t_v)
+        } else {
+          X_anom[valid, i, j] <- y_v - y_bar
+        }
+      }
+    }
+  }
+
+  # Restore masked zeros so downstream checks expecting finite values still pass
+  X_anom[is_zero] <- 0
+
+  return(X_anom)
+}
+
+sst <- compute_sst_anomalies(sst, month)
 
 make_windows <- function(X, window = 3) {
   
@@ -91,7 +150,7 @@ dim(window_sst)
 # ============================================================
 
 oni <- read.csv(
-  "/Users/danielecarla/Desktop/Data science/ENSO-Analysis/.downloads/oni.csv"
+  ".downloads/oni.csv"
 )
 
 head(oni)
