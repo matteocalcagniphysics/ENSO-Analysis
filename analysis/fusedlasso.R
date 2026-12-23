@@ -6,8 +6,8 @@ library(genlasso)
 # ============================================================
 
 dataset_path <- ".datasets/lasso_dataset.rds"
-final_coef_path <- ".results/fusedlasso_beta_4d.rds"
-final_results_path <- ".results/fusedlasso_results.rds"
+final_coef_path <- "results/fusedlasso_beta_4d.rds"
+final_results_path <- "results/fusedlasso_results.rds"
 
 # ============================================================
 # 1. LOAD PREPARED DATASET

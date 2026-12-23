@@ -6,8 +6,8 @@ library(sf)
 # ============================================================
 
 # Input 
-results_path <- ".results/fusedlasso_results.rds"
-beta_path <- ".results/fusedlasso_beta_4d.rds"  
+results_path <- "results/fusedlasso_results.rds"
+beta_path <- "results/fusedlasso_beta_4d.rds"  
 
 # Checks
 stopifnot(file.exists(results_path))
