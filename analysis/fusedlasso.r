@@ -1,27 +1,108 @@
 library(Matrix)
+library(genlasso)
 
-n <- 920
-K <- 3
-nlat <- 24
-nlon <- 72
-p <- K * nlat * nlon
+# ============================================================
+# 0. SET PATHS
+# ============================================================
 
-train_idx <- floor(0.75 * n)
-val_idx <- floor(0.9 * n)
+dataset_path <- ".datasets/lasso_dataset.rds"
+final_coef_path <- ".datasets/fusedlasso_beta_4d.rds"
+final_results_path <- ".datasets/fusedlasso_results.rds"
 
-# Original predictors 
-X <- array(
-    data = rnorm(n * p), 
-    dim = c(n, K, nlat, nlon)
+# ============================================================
+# 1. LOAD PREPARED DATASET
+# ============================================================
+
+if (!file.exists(dataset_path)) {
+  stop(
+    sprintf(
+      "Prepared dataset not found at '%s'. Run analysis/prepare_data.R first.",
+      dataset_path
+    )
+  )
+}
+
+lasso_dataset <- readRDS(dataset_path)
+
+X <- lasso_dataset$X
+y <- lasso_dataset$y
+time_index <- lasso_dataset$time_index
+target_time <- lasso_dataset$target_time
+lag <- lasso_dataset$lag
+k <- lasso_dataset$k
+n_variables <- lasso_dataset$n_variables
+n_timesteps <- lasso_dataset$n_timesteps
+n_lat <- lasso_dataset$n_lat
+n_lon <- lasso_dataset$n_lon
+
+n <- nrow(X)
+p <- ncol(X)
+
+cat("Loaded dataset:", dataset_path, "\n")
+cat("Number of observations:", n, "\n")
+cat("Number of predictors:", p, "\n")
+cat("p/n ratio:", p / n, "\n")
+
+stopifnot(n == length(y))
+stopifnot(all(is.finite(X)))
+stopifnot(all(is.finite(y)))
+
+# ============================================================
+# 2. TRAINING AND TEST SETS
+# ============================================================
+
+# Chronological split: approximately 80% training, 20% test
+
+test_start <- floor(0.8 * n) + 1
+
+# Introduce a temporal gap to prevent data leakage
+
+train_index <- 1:(test_start - lag - 1)
+test_index <- test_start:n
+
+X_train <- X[train_index, , drop = FALSE]
+y_train <- y[train_index]
+
+X_test <- X[test_index, , drop = FALSE]
+y_test <- y[test_index]
+
+n_train <- nrow(X_train)
+n_test <- nrow(X_test)
+
+cat("Training observations:", n_train, "\n")
+cat("Test observations:", n_test, "\n")
+
+dim(X_train)
+dim(X_test)
+
+# Check temporal separation
+
+stopifnot(
+  max(target_time[train_index]) <
+    min(time_index[test_index])
 )
 
-# Original targets
-y <- rnorm(n)
+# ============================================================
+# 3. FUSED LASSO DEFINITION
+# ============================================================
 
-# I flatten the samples tensors: n x 3 x 24 x 72 -> n x 5184
-X_mat <- matrix(data = X, nrow = n)
+# Stadardization of the data for fused lasso
+ocean_cols <- which(apply(X_train, 2, sd) > 0)
 
-# Build sparse 8-neighbor spatial difference matrix D (one row per undirected edge)
+X_train_o <- X_train[, ocean_cols, drop = FALSE]
+X_test_o <- X_test[, ocean_cols, drop = FALSE]
+
+x_mean <- colMeans(X_train_o)
+x_sd <- apply(X_train_o, 2, sd)
+
+X_train_s <- scale(X_train_o, center = x_mean, scale = x_sd)
+X_test_s <- scale(X_test_o, center = x_mean, scale = x_sd)
+
+y_mean <- mean(y_train)
+y_train_s <- y_train - y_mean
+
+# Build sparse 8-neighbor spatial difference matrix D 
+# This considers both ocean and land cells
 build_spatial_D_8 <- function(K = 3, nlat = 24, nlon = 72, wrap_lon = TRUE) {
     p <- K * nlat * nlon
     grid <- expand.grid(k = seq_len(K), i = seq_len(nlat), j = seq_len(nlon))
@@ -30,9 +111,11 @@ build_spatial_D_8 <- function(K = 3, nlat = 24, nlon = 72, wrap_lon = TRUE) {
     # 4 forward offsets cover all 8 neighbors around every pixel exactly once
     offsets <- list(
         c( 1L, 0L),  # South
-        c( 0L, 1L),  # East
-        c( 1L, 1L),  # South-East
-        c(-1L, 1L)   # North-East
+        c( 0L, 1L)  # East
+
+        # I removed these because the algorithm failed due to memory issues
+        #c( 1L, 1L),  # South-East
+        #c(-1L, 1L)   # North-East
     )
 
     u_list <- list()
@@ -63,26 +146,183 @@ build_spatial_D_8 <- function(K = 3, nlat = 24, nlon = 72, wrap_lon = TRUE) {
     )
 }
 
-D <- build_spatial_D_8(K = K, nlat = nlat, nlon = nlon, wrap_lon = TRUE)
+stopifnot(n_variables == 1)
 
-# Train, Val, Test split
-X_train <- X_mat[1:train_idx, ]
-X_val   <- X_mat[(train_idx + 1):val_idx, ]
-X_test  <- X_mat[(val_idx + 1):n, ]
+D <- build_spatial_D_8(K = n_timesteps, nlat = n_lat, nlon = n_lon, wrap_lon = TRUE)
 
-y_train <- y[1:train_idx]
-y_val   <- y[(train_idx + 1):val_idx]
-y_test  <- y[(val_idx + 1):n]
+stopifnot(ncol(D) == p)
 
-# Standardization
-x_mean <- colMeans(X_train)
-x_sd   <- apply(X_train, 2, sd)
+# Remove non ocean entries from D (no parameters needed there)
+D_good_cols <- D[, ocean_cols, drop = FALSE]
+D_o <- D_good_cols[rowSums(abs(D_good_cols)) == 2, , drop = FALSE] # Removed lines with uncomplete penalties
 
-X_train <- scale(X_train, center = x_mean, scale = x_sd)
-X_val   <- scale(X_val,   center = x_mean, scale = x_sd)
-X_test  <- scale(X_test,  center = x_mean, scale = x_sd)
+# ============================================================
+# 4. 3-FOLD CROSS VALIDATION 
+# ============================================================
 
-y_mean  <- mean(y_train)
-y_train <- y_train - y_mean
-y_val   <- y_val   - y_mean
-y_test  <- y_test  - y_mean
+K_cv <- 3 # Number of folds
+
+# Folds indeces
+cuts <- floor(
+    seq(
+        from = 0.5 * n_train, 
+        to = n_train, 
+        length.out = K_cv + 1
+    )
+)
+
+fold_fits <- vector(mode = "list", length = K_cv) # genlasso fits
+fold_val_idx <- vector(mode = "list", length = K_cv) # validation row indeces 
+fold_val_X <- vector(mode = "list", length = K_cv) # standardized validation X
+fold_y_mean <- numeric(length = K_cv) # each fold target mean
+
+# CV loop
+for (fold in 1:K_cv){
+    
+    train_cv <- 1:(cuts[fold] - lag) # Otherwise I have data leakage
+    val_cv <- (cuts[fold] + 1):cuts[fold + 1] 
+
+    x_mean_cv <- colMeans(X_train_o[train_cv,]) # predictors mean 
+    x_sd_cv <- apply(X_train_o[train_cv,], 2, sd) # predictors sd  
+    y_mean_cv <- mean(y_train[train_cv]) # targets mean
+
+    X_train_cv <- scale(X_train_o[train_cv,], center = x_mean_cv, scale = x_sd_cv)
+    y_train_cv <- y_train[train_cv] - y_mean_cv
+
+    fit_cv <- genlasso(
+        y = y_train_cv,
+        X = X_train_cv, 
+        D = D_o, 
+        maxsteps = 200, 
+        eps = 1e-4
+    )
+
+    fold_fits[[fold]] <- fit_cv
+    fold_val_idx[[fold]] <- val_cv
+    fold_val_X[[fold]] <- scale(X_train_o[val_cv,], center = x_mean_cv, scale = x_sd_cv)
+    fold_y_mean[fold] <- y_mean_cv 
+
+}
+
+lam_hi <- min( sapply(fold_fits, function(f) max(f$lambda)) ) # Upper bound lambda
+lam_lo <- max( sapply(fold_fits, function(f) min(f$lambda)) ) # Lower bound lambda
+
+stopifnot(lam_hi > lam_lo)
+
+# I already create the sequence of lambda that will be used in the prediction process
+lambda_grid <- exp(
+    seq(
+        from = log(lam_hi), 
+        to = log(lam_lo), 
+        length.out = 50
+    )
+)
+
+cv_errors <- matrix(NA_real_, nrow = K_cv, ncol = length(lambda_grid))
+
+for (fold in 1:K_cv){
+
+    # Calculate the new predictions
+    pred_cv <- predict(
+        object = fold_fits[[fold]], 
+        lambda = lambda_grid, 
+        Xnew = fold_val_X[[fold]]
+    )$fit
+    pred_cv <- pred_cv + fold_y_mean[fold] # Add back the fold average
+
+    y_va <- y_train[ fold_val_idx[[fold]] ] # Validation targets
+
+    cv_errors[fold,] <- colMeans((pred_cv - y_va)^2)
+
+}
+
+cvm <- colMeans(cv_errors)
+
+lambda.min <- lambda_grid[which.min(cvm)]
+
+# ============================================================
+# 5. GLOBAL FIT 
+# ============================================================
+
+final_fit <- genlasso(
+    y = y_train_s, 
+    X = X_train_s, 
+    D = D_o,
+    maxsteps = 500, 
+    eps = 1e-4,
+    verbose = TRUE
+)
+
+stopifnot(
+    lambda.min >= min(final_fit$lambda),
+    lambda.min <= max(final_fit$lambda)
+)
+
+final_pred <- predict(
+    object = final_fit, 
+    lambda = lambda.min, 
+    Xnew = X_test_s
+)
+
+final_pred_fit <- as.numeric(final_pred$fit)
+final_pred_fit <- final_pred_fit + y_mean
+
+final_mse <- mean((y_test - final_pred_fit)^2)
+final_rmse <- sqrt(final_mse)
+final_mae <- mean(abs(y_test - final_pred_fit))
+correlation <- cor(y_test, final_pred_fit)
+r2 <- 1 - sum((y_test - final_pred_fit)^2) / sum((y_test - mean(y_test))^2)
+
+# Baseline model: training mean
+y_baseline <- rep(y_mean, length(y_test))
+baseline_mse <- mean((y_test - y_baseline)^2)
+baseline_rmse <- sqrt(baseline_mse)
+baseline_mae <- mean(abs(y_test - y_baseline))
+
+results <- data.frame(
+    Model = c("GENLASSO", "Mean baseline"),
+    MSE = c(final_mse, baseline_mse),
+    RMSE = c(final_rmse, baseline_rmse),
+    MAE = c(final_mae, baseline_mae)
+)
+
+print(results)
+cat("Pearson correlation:", correlation, "\n")
+cat("Test R-squared:", r2, "\n")
+
+# Extract the coefficients estimated
+beta_ocean <- as.numeric(coef(final_fit, lambda = lambda.min)$beta)
+
+# Define the full beta coefficient vector
+betas <- rep(0, times = p)
+betas[ocean_cols] <- beta_ocean
+beta_4d <- array(
+    data = betas, 
+    dim = c(n_variables, n_timesteps, n_lat, n_lon)
+)
+
+# Save the final betas
+saveRDS(
+    object = beta_4d, 
+    file = final_coef_path
+)
+
+# Save metrics, CV curve, and test predictions 
+saveRDS(
+    object = list(
+        results = results,
+        correlation = correlation,
+        r2 = r2,
+        lambda_grid = lambda_grid,
+        cvm = cvm,
+        lambda_min = lambda.min,
+        target_time = target_time[test_index],
+        y_test = y_test,
+        y_pred = final_pred_fit,
+        y_baseline = y_baseline
+    ),
+    file = final_results_path
+)
+
+cat("Saved beta_4d to:", final_coef_path, "\n")
+cat("Saved results to:", final_results_path, "\n")
