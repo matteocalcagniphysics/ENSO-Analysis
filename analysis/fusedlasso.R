@@ -257,8 +257,9 @@ for (fold in 1:K_cv){
         y = y_train_cv / s_cv,
         X = X_train_cv / s_cv, 
         D = D_o, 
-        maxsteps = 1000, 
-        eps = 1e-4
+        maxsteps = 3000, 
+        eps = 1e-4, 
+        verbose = TRUE
     )
     cat(sprintf("Fold %d lambda range: [%.4f, %.4f] (%d steps)\n",
                 fold, min(fit_cv$lambda), max(fit_cv$lambda), length(fit_cv$lambda)))
@@ -316,7 +317,7 @@ final_fit <- genlasso(
     y = y_train_s / s_full, 
     X = X_train_s / s_full, 
     D = D_o,
-    maxsteps = 1500, 
+    maxsteps = 4000, 
     eps = 1e-4,
     verbose = TRUE
 )
