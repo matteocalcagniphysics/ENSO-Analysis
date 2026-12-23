@@ -251,13 +251,17 @@ for (fold in 1:K_cv){
     X_train_cv <- scale(X_train_o[train_cv,], center = x_mean_cv, scale = x_sd_cv)
     y_train_cv <- y_train[train_cv] - y_mean_cv
 
+    # Normalize by sqrt(n_fold) so the objective is 1/(2n) * ||y - Xb||^2 + lambda * ||Db||_1
+    s_cv <- sqrt(length(train_cv))
     fit_cv <- genlasso(
-        y = y_train_cv,
-        X = X_train_cv, 
+        y = y_train_cv / s_cv,
+        X = X_train_cv / s_cv, 
         D = D_o, 
-        maxsteps = 200, 
+        maxsteps = 1000, 
         eps = 1e-4
     )
+    cat(sprintf("Fold %d lambda range: [%.4f, %.4f] (%d steps)\n",
+                fold, min(fit_cv$lambda), max(fit_cv$lambda), length(fit_cv$lambda)))
 
     fold_fits[[fold]] <- fit_cv
     fold_val_idx[[fold]] <- val_cv
@@ -306,14 +310,18 @@ lambda.min <- lambda_grid[which.min(cvm)]
 # 6. GLOBAL FIT 
 # ============================================================
 
+# Normalize by sqrt(n_train) to match the CV lambda scale
+s_full <- sqrt(n_train)
 final_fit <- genlasso(
-    y = y_train_s, 
-    X = X_train_s, 
+    y = y_train_s / s_full, 
+    X = X_train_s / s_full, 
     D = D_o,
-    maxsteps = 500, 
+    maxsteps = 1500, 
     eps = 1e-4,
     verbose = TRUE
 )
+cat(sprintf("Final fit lambda range: [%.4f, %.4f] (%d steps), lambda.min = %.4f\n",
+            min(final_fit$lambda), max(final_fit$lambda), length(final_fit$lambda), lambda.min))
 
 stopifnot(
     lambda.min >= min(final_fit$lambda),
