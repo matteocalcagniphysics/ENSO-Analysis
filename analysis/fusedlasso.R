@@ -38,7 +38,69 @@ n_lon <- lasso_dataset$n_lon
 n <- nrow(X)
 p <- ncol(X)
 
+n_lat_orig <- n_lat
+n_lon_orig <- n_lon
+
+# ============================================================
+# 2. SPATIAL COARSE-GRAINING
+# ============================================================
+
+# Spatially coarse-grain (5° x 5° -> (5*f)° x (5*f)°) while preserving all K lags
+coarse_factor <- 2L  # 2 -> 10°x10° (12x36), 3 -> 15°x15° (8x24), 1 -> 5°x5° (24x72)
+
+coarse_grain_X <- function(X_mat, n_timesteps, n_lat, n_lon, factor) {
+  stopifnot(factor >= 1L, n_lat %% factor == 0L, n_lon %% factor == 0L)
+  n_obs <- nrow(X_mat)
+  X_4d <- array(X_mat, dim = c(n_obs, n_timesteps, n_lat, n_lon))
+  ocean_mask_fine <- apply(X_4d != 0, c(3, 4), any)
+
+  if (factor == 1L) {
+    return(list(
+      X = X_mat,
+      n_lat = n_lat,
+      n_lon = n_lon,
+      ocean_mask_fine = ocean_mask_fine
+    ))
+  }
+
+  # Mask land zeros as NA so coastal blocks average only ocean cells
+  X_4d[X_4d == 0] <- NA_real_
+
+  n_lat_c <- n_lat %/% factor
+  n_lon_c <- n_lon %/% factor
+  X_coarse <- array(0, dim = c(n_obs, n_timesteps, n_lat_c, n_lon_c))
+
+  for (r in seq_len(n_lat_c)) {
+    r_idx <- ((r - 1L) * factor + 1L):(r * factor)
+    for (c in seq_len(n_lon_c)) {
+      c_idx <- ((c - 1L) * factor + 1L):(c * factor)
+      blk <- X_4d[, , r_idx, c_idx, drop = FALSE]
+      avg <- rowMeans(blk, dims = 2, na.rm = TRUE)
+      avg[!is.finite(avg)] <- 0  # restore all-land blocks to 0
+      X_coarse[, , r, c] <- avg
+    }
+  }
+
+  list(
+    X = matrix(X_coarse, nrow = n_obs),
+    n_lat = n_lat_c,
+    n_lon = n_lon_c,
+    ocean_mask_fine = ocean_mask_fine
+  )
+}
+
+stopifnot(n_variables == 1)
+
+cg <- coarse_grain_X(X, n_timesteps, n_lat, n_lon, coarse_factor)
+X <- cg$X
+n_lat <- cg$n_lat
+n_lon <- cg$n_lon
+ocean_mask_fine <- cg$ocean_mask_fine
+p <- ncol(X)
+
 cat("Loaded dataset:", dataset_path, "\n")
+cat(sprintf("Coarse-grained grid: %dx%d (%d°x%d°, factor=%d)\n",
+            n_lat, n_lon, 5L * coarse_factor, 5L * coarse_factor, coarse_factor))
 cat("Number of observations:", n, "\n")
 cat("Number of predictors:", p, "\n")
 cat("p/n ratio:", p / n, "\n")
@@ -48,7 +110,7 @@ stopifnot(all(is.finite(X)))
 stopifnot(all(is.finite(y)))
 
 # ============================================================
-# 2. TRAINING AND TEST SETS
+# 3. TRAINING AND TEST SETS
 # ============================================================
 
 # Chronological split: approximately 80% training, 20% test
@@ -83,7 +145,7 @@ stopifnot(
 )
 
 # ============================================================
-# 3. FUSED LASSO DEFINITION
+# 4. FUSED LASSO DEFINITION
 # ============================================================
 
 # Stadardization of the data for fused lasso
@@ -157,7 +219,7 @@ D_good_cols <- D[, ocean_cols, drop = FALSE]
 D_o <- D_good_cols[rowSums(abs(D_good_cols)) == 2, , drop = FALSE] # Removed lines with uncomplete penalties
 
 # ============================================================
-# 4. 3-FOLD CROSS VALIDATION 
+# 5. 3-FOLD CROSS VALIDATION 
 # ============================================================
 
 K_cv <- 3 # Number of folds
@@ -241,7 +303,7 @@ cvm <- colMeans(cv_errors)
 lambda.min <- lambda_grid[which.min(cvm)]
 
 # ============================================================
-# 5. GLOBAL FIT 
+# 6. GLOBAL FIT 
 # ============================================================
 
 final_fit <- genlasso(
@@ -293,13 +355,27 @@ cat("Test R-squared:", r2, "\n")
 # Extract the coefficients estimated
 beta_ocean <- as.numeric(coef(final_fit, lambda = lambda.min)$beta)
 
-# Define the full beta coefficient vector
+# Define the full beta coefficient vector on the coarse grid
 betas <- rep(0, times = p)
 betas[ocean_cols] <- beta_ocean
-beta_4d <- array(
-    data = betas, 
+beta_coarse_4d <- array(
+    data = betas,
     dim = c(n_variables, n_timesteps, n_lat, n_lon)
 )
+
+# Expand back to the original 24x72 grid (0 on land) for analysis/coef_map.R
+beta_4d <- array(0, dim = c(n_variables, n_timesteps, n_lat_orig, n_lon_orig))
+row_map <- rep(seq_len(n_lat), each = coarse_factor)
+col_map <- rep(seq_len(n_lon), each = coarse_factor)
+for (t_idx in seq_len(n_timesteps)) {
+    fine_slice <- beta_coarse_4d[1, t_idx, row_map, col_map, drop = FALSE][1, 1, , ]
+    fine_slice[!ocean_mask_fine] <- 0
+    beta_4d[1, t_idx, , ] <- fine_slice
+}
+
+# Ensure output directory exists before saving
+dir.create(dirname(final_coef_path), recursive = TRUE, showWarnings = FALSE)
+dir.create(dirname(final_results_path), recursive = TRUE, showWarnings = FALSE)
 
 # Save the final betas
 saveRDS(
